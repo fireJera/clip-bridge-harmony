@@ -23,14 +23,14 @@ export class ImageStorageService {
     this.thumbnailsDir = `${filesDir}/thumbnails`;
   }
 
-  private ensureDirectories(): void {
+  private async ensureDirectories(): Promise<void> {
     if (this.dirsReady) return;
     try {
-      if (!fs.accessSync(this.imagesDir)) {
-        fs.mkdirSync(this.imagesDir);
+      if (!(await fs.access(this.imagesDir))) {
+        await fs.mkdir(this.imagesDir);
       }
-      if (!fs.accessSync(this.thumbnailsDir)) {
-        fs.mkdirSync(this.thumbnailsDir);
+      if (!(await fs.access(this.thumbnailsDir))) {
+        await fs.mkdir(this.thumbnailsDir);
       }
       this.dirsReady = true;
     } catch (e) {
@@ -38,21 +38,36 @@ export class ImageStorageService {
     }
   }
 
+  private async packJpeg(pixelMap: image.PixelMap, quality: number): Promise<ArrayBuffer> {
+    const packer: image.ImagePacker = image.createImagePacker();
+    const options: image.PackingOption = { format: 'image/jpeg', quality: quality };
+    try {
+      return await packer.packing(pixelMap, options);
+    } finally {
+      await packer.release();
+    }
+  }
+
+  private async writeImage(path: string, data: ArrayBuffer): Promise<void> {
+    const file: fs.File = await fs.open(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
+    try {
+      const bytesWritten: number = await fs.write(file.fd, data);
+      if (bytesWritten !== data.byteLength) {
+        throw new Error('Incomplete image write');
+      }
+    } finally {
+      await fs.close(file);
+    }
+  }
+
   /**
    * Saves a PixelMap as a JPEG file and returns the absolute path.
    */
   async saveImage(pixelMap: image.PixelMap, tempId: number): Promise<string> {
-    this.ensureDirectories();
-    const filePath = `${this.imagesDir}/img_${tempId}_${Date.now()}.jpg`;
-
-    const packer = image.createImagePacker();
-    const packOpts: image.PackingOption = { format: 'image/jpeg', quality: 90 };
-    const data: ArrayBuffer = await packer.packing(pixelMap, packOpts);
-    packer.release();
-
-    const file = fs.openSync(filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-    fs.writeSync(file.fd, data);
-    fs.closeSync(file);
+    await this.ensureDirectories();
+    const filePath: string = `${this.imagesDir}/img_${tempId}_${Date.now()}.jpg`;
+    const data: ArrayBuffer = await this.packJpeg(pixelMap, 90);
+    await this.writeImage(filePath, data);
 
     hilog.info(DOMAIN, TAG, 'Saved image: %{public}s (%d bytes)', filePath, data.byteLength);
     return filePath;
@@ -63,7 +78,7 @@ export class ImageStorageService {
    * Uses ImageSource + DecodingOptions for proper API 12 scaling.
    */
   async generateThumbnail(pixelMap: image.PixelMap, tempId: number): Promise<string> {
-    this.ensureDirectories();
+    await this.ensureDirectories();
     const thumbPath = `${this.thumbnailsDir}/thumb_${tempId}_${Date.now()}.jpg`;
 
     // Get original dimensions
@@ -86,26 +101,24 @@ export class ImageStorageService {
     if (targetW < 1) targetW = 1;
 
     // Pack original to buffer, then decode at target size
-    const srcPacker = image.createImagePacker();
-    const srcData: ArrayBuffer = await srcPacker.packing(pixelMap, { format: 'image/jpeg', quality: 80 });
-    srcPacker.release();
-
-    const imageSource = image.createImageSource(srcData);
-    const thumbPixelMap = await imageSource.createPixelMap({
+    const srcData: ArrayBuffer = await this.packJpeg(pixelMap, 80);
+    const imageSource: image.ImageSource = image.createImageSource(srcData);
+    const options: image.DecodingOptions = {
       desiredSize: { width: targetW, height: targetH },
       editable: false
-    });
-    imageSource.release();
-
-    // Pack thumbnail and write to file
-    const thumbPacker = image.createImagePacker();
-    const thumbData: ArrayBuffer = await thumbPacker.packing(thumbPixelMap, { format: 'image/jpeg', quality: 75 });
-    thumbPacker.release();
-    thumbPixelMap.release();
-
-    const file = fs.openSync(thumbPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-    fs.writeSync(file.fd, thumbData);
-    fs.closeSync(file);
+    };
+    let thumbData: ArrayBuffer;
+    try {
+      const thumbPixelMap: image.PixelMap = await imageSource.createPixelMap(options);
+      try {
+        thumbData = await this.packJpeg(thumbPixelMap, 75);
+      } finally {
+        await thumbPixelMap.release();
+      }
+    } finally {
+      await imageSource.release();
+    }
+    await this.writeImage(thumbPath, thumbData);
 
     hilog.info(DOMAIN, TAG, 'Saved thumbnail: %{public}s (%dx%d)', thumbPath, targetW, targetH);
     return thumbPath;
