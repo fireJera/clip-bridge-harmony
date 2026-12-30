@@ -109,6 +109,21 @@ export class DetailViewModel {
     }
   }
 
+  private async readImage(path: string): Promise<ArrayBuffer> {
+    const file: fs.File = await fs.open(path, fs.OpenMode.READ_ONLY);
+    try {
+      const stat: fs.Stat = await fs.stat(file.fd);
+      const buffer: ArrayBuffer = new ArrayBuffer(stat.size);
+      const bytesRead: number = await fs.read(file.fd, buffer);
+      if (bytesRead !== buffer.byteLength) {
+        throw new Error('Incomplete image read');
+      }
+      return buffer;
+    } finally {
+      await fs.close(file);
+    }
+  }
+
   /**
    * Copies the decrypted content back to the system clipboard.
    * Sets isCopied to true for 2 seconds to provide UI feedback.
@@ -122,18 +137,21 @@ export class DetailViewModel {
       if (this.entry.contentType === 'image') {
         const imgPath: string = this.entry.imagePath || this.entry.thumbnailPath;
         if (imgPath) {
-          const file = fs.openSync(imgPath, fs.OpenMode.READ_ONLY);
-          const stat = fs.statSync(imgPath);
-          const buffer = new ArrayBuffer(stat.size);
-          fs.readSync(file.fd, buffer);
-          fs.closeSync(file);
-
+          const buffer: ArrayBuffer = await this.readImage(imgPath);
           const imageSource: image.ImageSource = image.createImageSource(buffer);
-          const pixelMap: image.PixelMap = await imageSource.createPixelMap();
-          const pasteData: pasteboard.PasteData = pasteboard.createData(
-            pasteboard.MIMETYPE_PIXELMAP, pixelMap
-          );
-          await pasteboard.getSystemPasteboard().setData(pasteData);
+          try {
+            const pixelMap: image.PixelMap = await imageSource.createPixelMap();
+            try {
+              const pasteData: pasteboard.PasteData = pasteboard.createData(
+                pasteboard.MIMETYPE_PIXELMAP, pixelMap
+              );
+              await pasteboard.getSystemPasteboard().setData(pasteData);
+            } finally {
+              await pixelMap.release();
+            }
+          } finally {
+            await imageSource.release();
+          }
         }
       } else {
         const content: string = this.decryptedContent || this.entry.contentPreview;
